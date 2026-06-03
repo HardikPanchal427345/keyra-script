@@ -395,6 +395,7 @@
 
           function onMessage(event) {
             var data = event.data || {};
+             console.log(event.data)
             tryConsumeCallbackPayload(data, event.origin);
           }
 
