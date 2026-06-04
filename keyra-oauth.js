@@ -1,16 +1,30 @@
-/* KEYRA OAuth/Verify popup + PKCE (S256)
-   - global: window.KeyraOAuth.attach(...)
-   - callback handling works on the same page as redirect_uri
-*/
+/* KEYRA OAuth / Verify (vanilla browser)
+ * Matches simsecure-auth-session + get-started-simsecure hosted authorize UI.
+ *
+ * - Start: POST {authOrigin}/verify/start (PKCE S256)
+ * - Popup: postMessage from authorize UI origin with type KEYRA_AUTH_SUCCESS
+ * - Token: POST {authOrigin}/oauth/token
+ *
+ * Global API:
+ *   window.KeyraOAuth.attach(options)
+ *   window.KeyraOAuth.completeRedirectCallback(options)  // after redirect mode
+ */
 (function () {
   "use strict";
 
-  var STORAGE_KEY = "keyra:oauth:popup:v1";
-  var MSG_TYPE = "keyra:oauth:callback";
-  var LS_PREFIX = "keyra:oauth:callback:";
+  var STORAGE_KEY = "keyra:oauth:flow:v2";
+  var SUCCESS_MSG = "KEYRA_AUTH_SUCCESS";
+  var ERROR_MSG = "KEYRA_AUTH_ERROR";
 
   function nowMs() {
     return Date.now();
+  }
+
+  function randomState() {
+    if (window.crypto && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    return randomBase64url(24);
   }
 
   function base64urlEncode(bytes) {
@@ -67,7 +81,8 @@
         })
         .then(function (json) {
           if (!res.ok) {
-            var msg = json.error_description || json.message || json.error || "Request failed (" + res.status + ")";
+            var msg =
+              json.error_description || json.message || json.error || "Request failed (" + res.status + ")";
             throw new Error(msg);
           }
           return json;
@@ -78,7 +93,7 @@
   function writeStorage(value) {
     try {
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(value));
-    } catch (e) {}
+    } catch (e) { }
   }
 
   function readStorage() {
@@ -93,32 +108,17 @@
   function clearStorage() {
     try {
       sessionStorage.removeItem(STORAGE_KEY);
-    } catch (e) {}
+    } catch (e) { }
   }
 
-  function localStorageCallbackKey(state) {
-    return LS_PREFIX + String(state || "");
+  function isMobileDevice() {
+    return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
   }
 
-  function writeLocalStorageCallback(state, payload) {
-    try {
-      localStorage.setItem(localStorageCallbackKey(state), JSON.stringify(payload));
-    } catch (e) {}
-  }
-
-  function readLocalStorageCallback(state) {
-    try {
-      var raw = localStorage.getItem(localStorageCallbackKey(state));
-      return raw ? JSON.parse(raw) : null;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function clearLocalStorageCallback(state) {
-    try {
-      localStorage.removeItem(localStorageCallbackKey(state));
-    } catch (e) {}
+  function resolveTransportMode(requestedMode) {
+    var mode = String(requestedMode || "auto").trim();
+    if (mode === "popup" || mode === "redirect") return mode;
+    return isMobileDevice() ? "redirect" : "popup";
   }
 
   function centerPopup(url, w, h) {
@@ -128,7 +128,6 @@
     var height = window.innerHeight || document.documentElement.clientHeight || screen.height;
     var left = Math.max(0, width / 2 - w / 2 + dualScreenLeft);
     var top = Math.max(0, height / 2 - h / 2 + dualScreenTop);
-    // Intentionally omit noopener/noreferrer; some browsers force opener isolation for cross-origin anyway.
     var features =
       "popup=yes,width=" +
       w +
@@ -138,51 +137,7 @@
       Math.floor(top) +
       ",left=" +
       Math.floor(left);
-    return window.open(url, "keyra_oauth", features);
-  }
-
-  function isPopupCallbackPage() {
-    var params = new URLSearchParams(window.location.search || "");
-    return Boolean(params.get("code") && params.get("state"));
-  }
-
-  function handlePopupCallbackIfNeeded() {
-    if (!isPopupCallbackPage()) return false;
-    var params = new URLSearchParams(window.location.search || "");
-    var code = params.get("code");
-    var state = params.get("state");
-    writeLocalStorageCallback(state, {
-      type: MSG_TYPE,
-      code: code,
-      state: state,
-      at: nowMs(),
-    });
-    try {
-      if (window.opener) {
-        window.opener.postMessage({ type: MSG_TYPE, code: code, state: state, at: nowMs() }, "*");
-      }
-    } catch (e) {}
-    setTimeout(function () {
-      try {
-        window.close();
-      } catch (e) {}
-    }, 150);
-    return true;
-  }
-
-  function isLoopbackHost(hostname) {
-    var h = String(hostname || "").toLowerCase();
-    return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
-  }
-
-  function loopbackOriginsEquivalent(a, b) {
-    try {
-      var ua = new URL(a);
-      var ub = new URL(b);
-      return ua.protocol === ub.protocol && ua.port === ub.port && isLoopbackHost(ua.hostname) && isLoopbackHost(ub.hostname);
-    } catch (e) {
-      return false;
-    }
+    return window.open(url, "keyra_verify_popup", features);
   }
 
   function exchangeCodeForTokenAndMaybeUserinfo(args) {
@@ -206,6 +161,7 @@
 
       var result = {
         access_token: accessToken,
+        verification_token: accessToken,
         token_type: tokenRes.token_type || "Bearer",
         expires_in: tokenRes.expires_in,
         user: tokenRes.user || null,
@@ -234,11 +190,9 @@
                 };
               });
           }
-          return r
-            .json()
-            .catch(function () {
-              return null;
-            });
+          return r.json().catch(function () {
+            return null;
+          });
         })
         .then(function (userinfo) {
           if (userinfo && userinfo.__keyra_userinfo_error) {
@@ -260,13 +214,226 @@
     });
   }
 
+  function startVerification(opts, state, verifier, codeChallenge, transportMode) {
+    var authOrigin = String(opts.authOrigin || "").replace(/\/+$/g, "");
+    var clientId = String(opts.clientId || "").trim();
+    var redirectUri = String(opts.redirectUri || "").trim();
+    var scope = String(opts.scope || "verify").trim();
+    var timeoutMs = Number(opts.timeoutMs || 2 * 60 * 1000);
+
+    return readJson(authOrigin + "/verify/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        state: state,
+        response_type: "code",
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        scope: scope,
+        mode: transportMode,
+      }),
+    }).then(function (startRes) {
+      var authorizeUrl = startRes.authorize_url || startRes.authorizeUrl;
+      if (!authorizeUrl) throw new Error("Missing authorize_url from /verify/start");
+
+      var authorizeOrigin;
+      try {
+        authorizeOrigin = new URL(authorizeUrl).origin;
+      } catch (e) {
+        throw new Error("Invalid authorize_url from /verify/start");
+      }
+
+      var startedAt = nowMs();
+      writeStorage({
+        state: state,
+        verifier: verifier,
+        authOrigin: authOrigin,
+        clientId: clientId,
+        redirectUri: redirectUri,
+        authorizeOrigin: authorizeOrigin,
+        verificationId: startRes.verification_id || startRes.auth_request_id || null,
+        startedAt: startedAt,
+        expiresAt: startedAt + timeoutMs,
+        transportMode: transportMode,
+      });
+
+      return {
+        authorizeUrl: authorizeUrl,
+        authorizeOrigin: authorizeOrigin,
+        state: state,
+        verificationId: startRes.verification_id || startRes.auth_request_id || null,
+      };
+    });
+  }
+
+  function runPopupFlow(opts, start) {
+    var onSuccess = typeof opts.onSuccess === "function" ? opts.onSuccess : function () { };
+    var onError = typeof opts.onError === "function" ? opts.onError : function () { };
+    var timeoutMs = Number(opts.timeoutMs || 2 * 60 * 1000);
+    var popupWidth = Number(opts.popupWidth || 520);
+    var popupHeight = Number(opts.popupHeight || 720);
+    var done = false;
+    var verificationReceived = false;
+
+    var popup = centerPopup(start.authorizeUrl, popupWidth, popupHeight);
+    if (!popup) {
+      clearStorage();
+      onError(new Error("Popup blocked by browser"));
+      return;
+    }
+
+    var done = false;
+
+    function finishSuccess(result) {
+      if (done) return;
+      done = true;
+      cleanup();
+      clearStorage();
+      try {
+        popup.close();
+      } catch (e) { }
+      onSuccess(result);
+    }
+
+    function finishError(err) {
+      if (done) return;
+      done = true;
+      cleanup();
+      clearStorage();
+      try {
+        popup.close();
+      } catch (e) { }
+      onError(err instanceof Error ? err : new Error(String(err)));
+    }
+
+    function cleanup() {
+      try {
+        clearTimeout(timer);
+      } catch (e) { }
+      try {
+        clearInterval(closePoll);
+      } catch (e) { }
+      window.removeEventListener("message", onMessage);
+    }
+
+    var timer = setTimeout(function () {
+      finishError(new Error("Timed out waiting for KEYRA verification"));
+    }, timeoutMs);
+
+    var closePoll = setInterval(function () {
+      if (done) return;
+
+      try {
+        if (popup.closed) {
+
+          // Popup already sent success message.
+          // Ignore closure and wait for token exchange.
+          if (verificationReceived) {
+            return;
+          }
+
+          finishError(
+            new Error("Popup closed before verification completed")
+          );
+        }
+      } catch (e) { }
+    }, 400);
+
+    function onMessage(event) {
+      if (done) return;
+
+      if (String(event.origin || "") !== String(start.authorizeOrigin || "")) {
+        return;
+      }
+
+      var payload = event.data || {};
+
+      if (payload.type === ERROR_MSG) {
+        finishError(new Error(payload.error || "Verification was denied"));
+        return;
+      }
+
+      if (
+        payload.type !== SUCCESS_MSG ||
+        !payload.code ||
+        String(payload.state || "") !== String(start.state)
+      ) {
+        return;
+      }
+
+      // IMPORTANT:
+      // We have received a valid success response from the popup.
+      // The popup is expected to close now.
+      verificationReceived = true;
+
+      var stored = readStorage();
+
+      if (!stored) {
+        finishError(new Error("Missing PKCE session state"));
+        return;
+      }
+
+      exchangeCodeForTokenAndMaybeUserinfo({
+        stored: stored,
+        opts: opts,
+        code: String(payload.code),
+      })
+        .then(finishSuccess)
+        .catch(finishError);
+    }
+
+    window.addEventListener("message", onMessage);
+  }
+
+  function runRedirectFlow(start) {
+    window.location.href = start.authorizeUrl;
+  }
+
+  function tryAutoCompleteRedirectFromUrl(opts) {
+    var params = new URLSearchParams(window.location.search || "");
+    var code = params.get("code");
+    var state = params.get("state");
+    if (!code || !state) return false;
+
+    // Popup completion is handled by get-started /oauth/authorize/success via postMessage.
+    if (window.opener && !window.opener.closed) return false;
+
+    var stored = readStorage();
+    if (!stored || String(stored.state || "") !== String(state)) return false;
+    if (stored.expiresAt && stored.expiresAt <= nowMs()) {
+      clearStorage();
+      return false;
+    }
+
+    var onSuccess = typeof opts.onSuccess === "function" ? opts.onSuccess : function () { };
+    var onError = typeof opts.onError === "function" ? opts.onError : function () { };
+
+    exchangeCodeForTokenAndMaybeUserinfo({ stored: stored, opts: opts, code: code })
+      .then(function (result) {
+        clearStorage();
+        try {
+          var clean = new URL(window.location.href);
+          clean.searchParams.delete("code");
+          clean.searchParams.delete("state");
+          window.history.replaceState({}, document.title, clean.pathname + clean.search + clean.hash);
+        } catch (e) { }
+        onSuccess(result);
+      })
+      .catch(function (err) {
+        clearStorage();
+        onError(err);
+      });
+
+    return true;
+  }
+
   function attach(opts) {
     if (!opts) throw new Error("KeyraOAuth.attach requires options");
     var authOrigin = String(opts.authOrigin || "").replace(/\/+$/g, "");
     var clientId = String(opts.clientId || "").trim();
     var redirectUri = String(opts.redirectUri || "").trim();
-    var scope = String(opts.scope || "verify").trim();
-    var mode = String(opts.mode || "auto").trim();
 
     if (!authOrigin || !clientId || !redirectUri) {
       throw new Error("authOrigin, clientId, and redirectUri are required");
@@ -276,12 +443,12 @@
     if (!button && opts.selector) button = document.querySelector(String(opts.selector));
     if (!button) throw new Error("button (element) or selector is required");
 
-    var popupWidth = Number(opts.popupWidth || 520);
-    var popupHeight = Number(opts.popupHeight || 720);
-    var timeoutMs = Number(opts.timeoutMs || 2 * 60 * 1000);
+    var onSuccess = typeof opts.onSuccess === "function" ? opts.onSuccess : function () { };
+    var onError = typeof opts.onError === "function" ? opts.onError : function () { };
 
-    var onSuccess = typeof opts.onSuccess === "function" ? opts.onSuccess : function () {};
-    var onError = typeof opts.onError === "function" ? opts.onError : function () {};
+    if (opts.autoCompleteRedirect !== false) {
+      tryAutoCompleteRedirectFromUrl(opts);
+    }
 
     button.addEventListener("click", function () {
       var active = readStorage();
@@ -290,134 +457,20 @@
         return;
       }
 
-      var state = randomBase64url(24);
-      var verifier = randomBase64url(48);
+      var state = randomState();
+      var verifier = randomBase64url(32);
+      var transportMode = resolveTransportMode(opts.mode);
 
       buildPkceChallenge(verifier)
         .then(function (codeChallenge) {
-          var startedAt = nowMs();
-          writeStorage({
-            state: state,
-            verifier: verifier,
-            authOrigin: authOrigin,
-            clientId: clientId,
-            redirectUri: redirectUri,
-            callbackOrigin: (function () {
-              try {
-                return new URL(redirectUri).origin;
-              } catch (e) {
-                return null;
-              }
-            })(),
-            startedAt: startedAt,
-            expiresAt: startedAt + timeoutMs,
-          });
-
-          return readJson(authOrigin + "/verify/start", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              client_id: clientId,
-              redirect_uri: redirectUri,
-              state: state,
-              response_type: "code",
-              code_challenge: codeChallenge,
-              code_challenge_method: "S256",
-              scope: scope,
-              mode: mode,
-            }),
-          });
+          return startVerification(opts, state, verifier, codeChallenge, transportMode);
         })
-        .then(function (startRes) {
-          var authorizeUrl = startRes.authorize_url || startRes.authorizeUrl;
-          if (!authorizeUrl) throw new Error("Missing authorize_url from /verify/start");
-
-          var popup = centerPopup(authorizeUrl, popupWidth, popupHeight);
-          if (!popup) throw new Error("Popup blocked by browser");
-
-          var done = false;
-          var timer = setTimeout(function () {
-            if (done) return;
-            done = true;
-            clearStorage();
-            try {
-              popup.close();
-            } catch (e) {}
-            onError(new Error("Timed out waiting for KEYRA popup"));
-          }, timeoutMs);
-
-          function cleanup() {
-            try {
-              clearTimeout(timer);
-            } catch (e) {}
-            window.removeEventListener("message", onMessage);
-            window.removeEventListener("storage", onStorage);
-            try {
-              clearInterval(lsPoll);
-            } catch (e) {}
+        .then(function (start) {
+          if (transportMode === "redirect") {
+            runRedirectFlow(start);
+            return;
           }
-
-          function tryConsumeCallbackPayload(payload, eventOrigin) {
-            if (!payload || payload.type !== MSG_TYPE) return false;
-            var stored = readStorage();
-            if (!stored || !stored.state) return false;
-            if (String(payload.state || "") !== String(stored.state)) return false;
-
-            var expectedOrigin = stored.callbackOrigin || window.location.origin;
-            if (eventOrigin && eventOrigin !== expectedOrigin && !loopbackOriginsEquivalent(eventOrigin, expectedOrigin)) {
-              return false;
-            }
-
-            if (done) return true;
-            done = true;
-            cleanup();
-            clearLocalStorageCallback(stored.state);
-
-            var code = String(payload.code || "").trim();
-            if (!code) {
-              clearStorage();
-              onError(new Error("Missing code from popup callback"));
-              return true;
-            }
-
-            exchangeCodeForTokenAndMaybeUserinfo({ stored: stored, opts: opts, code: code })
-              .then(function (result) {
-                clearStorage();
-                onSuccess(result);
-              })
-              .catch(function (err) {
-                clearStorage();
-                onError(err);
-              });
-
-            return true;
-          }
-
-          function onMessage(event) {
-            var data = event.data || {};
-             console.log(event.data)
-            tryConsumeCallbackPayload(data, event.origin);
-          }
-
-          function onStorage(e) {
-            if (!e || !e.key) return;
-            var stored = readStorage();
-            if (!stored || !stored.state) return;
-            if (e.key !== localStorageCallbackKey(stored.state)) return;
-            var payload = readLocalStorageCallback(stored.state);
-            tryConsumeCallbackPayload(payload, stored.callbackOrigin || null);
-          }
-
-          var lsPoll = setInterval(function () {
-            if (done) return;
-            var stored = readStorage();
-            if (!stored || !stored.state) return;
-            var payload = readLocalStorageCallback(stored.state);
-            if (payload) tryConsumeCallbackPayload(payload, stored.callbackOrigin || null);
-          }, 250);
-
-          window.addEventListener("message", onMessage);
-          window.addEventListener("storage", onStorage);
+          runPopupFlow(opts, start);
         })
         .catch(function (err) {
           clearStorage();
@@ -425,16 +478,19 @@
         });
     });
 
-    return function detach() {
-      // no-op
-    };
+    return function detach() { };
   }
 
-  // Popup callback handling: if the hosted UI redirects back to the same page
-  // with ?code&state, this will fire and close the popup.
-  if (handlePopupCallbackIfNeeded()) return;
+  function completeRedirectCallback(opts) {
+    if (!opts) throw new Error("KeyraOAuth.completeRedirectCallback requires options");
+    if (!tryAutoCompleteRedirectFromUrl(opts)) {
+      var onError = typeof opts.onError === "function" ? opts.onError : function () { };
+      onError(new Error("No OAuth redirect callback (?code & ?state) or session state to complete"));
+    }
+    return readStorage();
+  }
 
   window.KeyraOAuth = window.KeyraOAuth || {};
   window.KeyraOAuth.attach = attach;
+  window.KeyraOAuth.completeRedirectCallback = completeRedirectCallback;
 })();
-
